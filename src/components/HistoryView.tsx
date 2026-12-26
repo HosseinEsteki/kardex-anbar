@@ -6,9 +6,11 @@ import { formatFaDateTime, formatFaNumber } from '../utils/format.ts';
 interface HistoryViewProps {
   dispatches: DispatchRecord[];
   loading: boolean;
+  isAdmin: boolean;
+  onDownloadCsv: (record: DispatchRecord) => void;
 }
 
-export function HistoryView({ dispatches, loading }: HistoryViewProps) {
+export function HistoryView({ dispatches, loading, isAdmin, onDownloadCsv }: HistoryViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(dispatches[0]?.id ?? null);
   const [payloadId, setPayloadId] = useState<string | null>(null);
 
@@ -105,27 +107,28 @@ export function HistoryView({ dispatches, loading }: HistoryViewProps) {
                     )}
                   </div>
 
-                  <div className="flex flex-wrap gap-2">
-                    <a
-                      href={`/api/dispatches/${encodeURIComponent(record.id)}/csv`}
-                      download
-                      rel="noopener noreferrer"
-                      className="min-h-[40px] px-3.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>دانلود اکسل (CSV)</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => setPayloadId(showPayload ? null : record.id)}
-                      className="min-h-[40px] px-3.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
-                    >
-                      <Code2 className="w-3.5 h-3.5" />
-                      <span>{showPayload ? 'بستن JSON ارسالی' : 'مشاهده ساختار JSON API'}</span>
-                    </button>
-                  </div>
+                  {isAdmin && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onDownloadCsv(record)}
+                        className="min-h-[40px] px-3.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>دانلود اکسل (CSV)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPayloadId(showPayload ? null : record.id)}
+                        className="min-h-[40px] px-3.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                      >
+                        <Code2 className="w-3.5 h-3.5" />
+                        <span>{showPayload ? 'بستن JSON ارسالی' : 'مشاهده ساختار JSON API'}</span>
+                      </button>
+                    </div>
+                  )}
 
-                  {showPayload && (
+                  {isAdmin && showPayload && (
                     <pre
                       dir="ltr"
                       className="rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono overflow-x-auto max-h-60 leading-5"

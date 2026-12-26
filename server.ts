@@ -5,7 +5,22 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { buildInitialCatalog, type CatalogStore } from './server/catalog.ts';
-import type { ApiSettings, DispatchLineItem, DispatchRecord, Vendor } from './src/types.ts';
+import {
+  SESSION_TTL_MS,
+  USERNAME_PATTERN,
+  createSessionToken,
+  getEnvAdminConfig,
+  hashPassword,
+  normalizeUsername,
+  sanitizeStoredUsers,
+  timingSafeStringEqual,
+  toManagedUser,
+  toPublicAuthUser,
+  verifyPassword,
+  type SessionEntry,
+  type StoredUserRecord,
+} from './server/auth.ts';
+import type { ApiSettings, AuthUser, DispatchLineItem, DispatchRecord, UserRole, Vendor } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +28,7 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const DISPATCHES_FILE = path.resolve(DATA_DIR, 'dispatches.json');
 const SETTINGS_FILE = path.resolve(DATA_DIR, 'settings.json');
+const USERS_FILE = path.resolve(DATA_DIR, 'users.json');
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -242,6 +258,92 @@ let settings: ApiSettings = sanitizeSettingsFromUnknown(
   readJsonFile<unknown>(SETTINGS_FILE, {}),
   getDefaultSettings(),
 );
+let users: StoredUserRecord[] = sanitizeStoredUsers(readJsonFile<unknown>(USERS_FILE, []));
+const sessions = new Map<string, SessionEntry>();
+
+interface AuthenticatedRequest extends Request {
+  authUser?: AuthUser;
+  authToken?: string;
+}
+
+function hasActiveAdminAccount(): boolean {
+  return users.some((u) => u.role === 'admin' && u.active);
+}
+
+function needsAdminBootstrap(): boolean {
+  return !getEnvAdminConfig().configured && !hasActiveAdminAccount();
+}
+
+function cleanupExpiredSessions(): void {
+  const now = Date.now();
+  for (const [token, entry] of sessions) {
+    if (entry.expiresAt <= now) sessions.delete(token);
+  }
+}
+
+function issueSession(user: AuthUser): string {
+  cleanupExpiredSessions();
+  const token = createSessionToken();
+  sessions.set(token, {
+    token,
+    user,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function revokeUserSessions(userId: string): void {
+  for (const [token, entry] of sessions) {
+    if (entry.user.id === userId) sessions.delete(token);
+  }
+}
+
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || typeof header !== 'string') return null;
+  const match = /^Bearer\s+([a-f0-9]{32,128})$/i.exec(header.trim());
+  return match ? match[1] : null;
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  cleanupExpiredSessions();
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'برای ادامه، لطفاً وارد حساب کاربری خود شوید.' });
+    return;
+  }
+  const session = sessions.get(token);
+  if (!session || session.expiresAt <= Date.now()) {
+    if (session) sessions.delete(token);
+    res.status(401).json({ error: 'نشست کاربری منقضی شده است. لطفاً دوباره وارد شوید.' });
+    return;
+  }
+
+  // Verify non-env users are still active
+  if (!session.user.isEnvAdmin) {
+    const dbUser = users.find((u) => u.id === session.user.id);
+    if (!dbUser || !dbUser.active) {
+      sessions.delete(token);
+      res.status(401).json({ error: 'حساب کاربری غیرفعال یا حذف شده است.' });
+      return;
+    }
+    session.user = toPublicAuthUser(dbUser);
+  }
+
+  req.authUser = session.user;
+  req.authToken = token;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (req.authUser?.role !== 'admin') {
+      res.status(403).json({ error: 'این عملیات فقط توسط مدیر سیستم مجاز است.' });
+      return;
+    }
+    next();
+  });
+}
 
 function enrichVendor(vendorBase: CatalogStore['vendors'][number]): Vendor {
   const items = catalog.itemsByVendor[vendorBase.id] ?? [];
@@ -271,6 +373,7 @@ app.use(express.json({ limit: '256kb' }));
 
 const apiReadLimiter = createRateLimiter(60_000, 180);
 const apiWriteLimiter = createRateLimiter(60_000, 40);
+const authLimiter = createRateLimiter(60_000, 15);
 
 // Disable caching, enforce rate limits, and check Origin for state-changing API routes
 app.use('/api', apiReadLimiter, (req, res, next) => {
@@ -290,12 +393,270 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, time: new Date().toISOString() });
 });
 
-app.get('/api/vendors', (_req: Request, res: Response) => {
+// ---------------- Auth Endpoints ----------------
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  res.json({
+    needsBootstrap: needsAdminBootstrap(),
+    envAdminConfigured: getEnvAdminConfig().configured,
+  });
+});
+
+app.post('/api/auth/bootstrap', authLimiter, (req: Request, res: Response) => {
+  if (!needsAdminBootstrap()) {
+    res.status(409).json({ error: 'حساب مدیر سیستم قبلاً ایجاد شده است. لطفاً از صفحه ورود استفاده کنید.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as { username?: unknown; displayName?: unknown; password?: unknown };
+  const username = normalizeUsername(body.username);
+  const displayName = safeText(body.displayName, 80);
+  const password = typeof body.password === 'string' ? body.password : '';
+
+  if (!USERNAME_PATTERN.test(username)) {
+    res.status(400).json({ error: 'نام کاربری باید بین ۳ تا ۴۰ کاراکتر انگلیسی، عدد یا . _ - باشد.' });
+    return;
+  }
+  if (displayName.length < 2) {
+    res.status(400).json({ error: 'نام و نام خانوادگی مدیر را وارد کنید.' });
+    return;
+  }
+  if (password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'رمز عبور باید حداقل ۸ کاراکتر باشد.' });
+    return;
+  }
+
+  const { salt, hash } = hashPassword(password);
+  const adminUser: StoredUserRecord = {
+    id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    username,
+    displayName,
+    role: 'admin',
+    active: true,
+    passwordSalt: salt,
+    passwordHash: hash,
+    createdAt: new Date().toISOString(),
+  };
+
+  users = [adminUser, ...users];
+  writeJsonFile(USERS_FILE, users);
+
+  const publicUser = toPublicAuthUser(adminUser);
+  const token = issueSession(publicUser);
+  res.status(201).json({ token, user: publicUser });
+});
+
+app.post('/api/auth/login', authLimiter, (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as { username?: unknown; password?: unknown };
+  const username = normalizeUsername(body.username);
+  const password = typeof body.password === 'string' ? body.password : '';
+
+  if (!username || !password) {
+    res.status(400).json({ error: 'نام کاربری و رمز عبور را وارد کنید.' });
+    return;
+  }
+
+  // Check env-configured admin override first
+  const envAdmin = getEnvAdminConfig();
+  if (
+    envAdmin.configured &&
+    timingSafeStringEqual(username, envAdmin.username) &&
+    timingSafeStringEqual(password, envAdmin.passcode)
+  ) {
+    const publicUser: AuthUser = {
+      id: 'env-admin',
+      username: envAdmin.username,
+      displayName: 'مدیر سیستم',
+      role: 'admin',
+      isEnvAdmin: true,
+    };
+    const token = issueSession(publicUser);
+    res.json({ token, user: publicUser });
+    return;
+  }
+
+  const record = users.find((u) => u.username === username);
+  if (!record || !record.active) {
+    res.status(401).json({ error: 'نام کاربری یا رمز عبور اشتباه است.' });
+    return;
+  }
+
+  if (!verifyPassword(password, record.passwordSalt, record.passwordHash)) {
+    res.status(401).json({ error: 'نام کاربری یا رمز عبور اشتباه است.' });
+    return;
+  }
+
+  const publicUser = toPublicAuthUser(record);
+  const token = issueSession(publicUser);
+  res.json({ token, user: publicUser });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ user: req.authUser });
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  if (req.authToken) sessions.delete(req.authToken);
+  res.json({ ok: true });
+});
+
+// ---------------- Admin-Only User Management ----------------
+app.get('/api/users', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ users: users.map(toManagedUser) });
+});
+
+app.post('/api/users', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const body = (req.body ?? {}) as {
+    username?: unknown;
+    displayName?: unknown;
+    password?: unknown;
+    role?: unknown;
+  };
+  const username = normalizeUsername(body.username);
+  const displayName = safeText(body.displayName, 80);
+  const password = typeof body.password === 'string' ? body.password : '';
+  const role: UserRole = body.role === 'admin' ? 'admin' : 'operator';
+
+  if (!USERNAME_PATTERN.test(username)) {
+    res.status(400).json({ error: 'نام کاربری باید بین ۳ تا ۴۰ کاراکتر انگلیسی، عدد یا . _ - باشد.' });
+    return;
+  }
+  if (displayName.length < 2) {
+    res.status(400).json({ error: 'نام و نام خانوادگی کاربر را وارد کنید.' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'رمز عبور باید بین ۶ تا ۱۲۸ کاراکتر باشد.' });
+    return;
+  }
+  if (users.some((u) => u.username === username)) {
+    res.status(409).json({ error: 'این نام کاربری قبلاً ثبت شده است.' });
+    return;
+  }
+  if (getEnvAdminConfig().configured && username === getEnvAdminConfig().username) {
+    res.status(409).json({ error: 'این نام کاربری برای مدیر سیستم رزرو شده است.' });
+    return;
+  }
+
+  const { salt, hash } = hashPassword(password);
+  const newUser: StoredUserRecord = {
+    id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    username,
+    displayName,
+    role,
+    active: true,
+    passwordSalt: salt,
+    passwordHash: hash,
+    createdAt: new Date().toISOString(),
+  };
+
+  users = [newUser, ...users];
+  writeJsonFile(USERS_FILE, users);
+  res.status(201).json({ user: toManagedUser(newUser) });
+});
+
+app.patch('/api/users/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = String(req.params.id ?? '').trim();
+  const idx = users.findIndex((u) => u.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'کاربر مورد نظر یافت نشد.' });
+    return;
+  }
+
+  const target = users[idx];
+  const body = (req.body ?? {}) as {
+    displayName?: unknown;
+    role?: unknown;
+    active?: unknown;
+    password?: unknown;
+  };
+
+  const nextDisplayName = body.displayName !== undefined ? safeText(body.displayName, 80) : target.displayName;
+  if (nextDisplayName.length < 2) {
+    res.status(400).json({ error: 'نام و نام خانوادگی معتبر نیست.' });
+    return;
+  }
+
+  const nextRole: UserRole =
+    body.role === 'admin' || body.role === 'operator' ? body.role : target.role;
+  const nextActive = typeof body.active === 'boolean' ? body.active : target.active;
+
+  if (target.id === req.authUser?.id && (!nextActive || nextRole !== 'admin')) {
+    res.status(400).json({ error: 'امکان غیرفعال کردن یا تغییر نقش حساب خودتان وجود ندارد.' });
+    return;
+  }
+
+  const otherActiveAdmins = users.some(
+    (u) => u.id !== target.id && u.role === 'admin' && u.active,
+  );
+  if (target.role === 'admin' && target.active && (!nextActive || nextRole !== 'admin') && !otherActiveAdmins && !getEnvAdminConfig().configured) {
+    res.status(400).json({ error: 'حداقل یک حساب مدیر فعال باید در سیستم باقی بماند.' });
+    return;
+  }
+
+  let passwordSalt = target.passwordSalt;
+  let passwordHash = target.passwordHash;
+  if (body.password !== undefined && body.password !== '') {
+    const newPass = typeof body.password === 'string' ? body.password : '';
+    if (newPass.length < 6 || newPass.length > 128) {
+      res.status(400).json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' });
+      return;
+    }
+    const hashed = hashPassword(newPass);
+    passwordSalt = hashed.salt;
+    passwordHash = hashed.hash;
+  }
+
+  const updated: StoredUserRecord = {
+    ...target,
+    displayName: nextDisplayName,
+    role: nextRole,
+    active: nextActive,
+    passwordSalt,
+    passwordHash,
+  };
+
+  users = users.map((u) => (u.id === target.id ? updated : u));
+  writeJsonFile(USERS_FILE, users);
+
+  if (!updated.active || passwordHash !== target.passwordHash) {
+    revokeUserSessions(updated.id);
+  }
+
+  res.json({ user: toManagedUser(updated) });
+});
+
+app.delete('/api/users/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = String(req.params.id ?? '').trim();
+  const target = users.find((u) => u.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'کاربر مورد نظر یافت نشد.' });
+    return;
+  }
+  if (target.id === req.authUser?.id) {
+    res.status(400).json({ error: 'امکان حذف حساب کاربری خودتان وجود ندارد.' });
+    return;
+  }
+  const otherActiveAdmins = users.some(
+    (u) => u.id !== target.id && u.role === 'admin' && u.active,
+  );
+  if (target.role === 'admin' && target.active && !otherActiveAdmins && !getEnvAdminConfig().configured) {
+    res.status(400).json({ error: 'حداقل یک حساب مدیر فعال باید باقی بماند.' });
+    return;
+  }
+
+  users = users.filter((u) => u.id !== id);
+  writeJsonFile(USERS_FILE, users);
+  revokeUserSessions(id);
+  res.json({ ok: true });
+});
+
+// ---------------- Protected Kardex Operations ----------------
+app.get('/api/vendors', requireAuth, (_req: Request, res: Response) => {
   const list = catalog.vendors.map(enrichVendor);
   res.json({ vendors: list, date: getTodayIso() });
 });
 
-app.get('/api/waste-basket/:vendorId', (req: Request, res: Response) => {
+app.get('/api/waste-basket/:vendorId', requireAuth, (req: Request, res: Response) => {
   const vendorId = String(req.params.vendorId ?? '').trim();
   if (!ID_PATTERN.test(vendorId)) {
     res.status(400).json({ error: 'شناسه کارخانه مقصد نامعتبر است.' });
@@ -323,7 +684,7 @@ interface SubmitItemBody {
   undamaged?: unknown;
 }
 
-app.post('/api/waste-basket/:vendorId/submit', (req: Request, res: Response) => {
+app.post('/api/waste-basket/:vendorId/submit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const vendorId = String(req.params.vendorId ?? '').trim();
   if (!ID_PATTERN.test(vendorId)) {
     res.status(400).json({ error: 'شناسه کارخانه مقصد نامعتبر است.' });
@@ -474,9 +835,9 @@ app.post('/api/waste-basket/:vendorId/submit', (req: Request, res: Response) => 
     vendorId: vendorBase.id,
     vendorName: vendorBase.name,
     submittedAt: new Date().toISOString(),
-    driverName: safeText(body.driverName, 80),
-    vehiclePlate: safeText(body.vehiclePlate, 40),
-    operatorName: safeText(body.operatorName, 80) || settings.defaultOperator,
+    driverName: '',
+    vehiclePlate: '',
+    operatorName: req.authUser?.displayName || req.authUser?.username || settings.defaultOperator,
     note: safeText(body.note, 300),
     totalCatalogItems: catalogItems.length,
     filledItemCount: acceptedLines.length,
@@ -496,11 +857,11 @@ app.post('/api/waste-basket/:vendorId/submit', (req: Request, res: Response) => 
   });
 });
 
-app.get('/api/dispatches', (_req: Request, res: Response) => {
+app.get('/api/dispatches', requireAuth, (_req: Request, res: Response) => {
   res.json({ dispatches });
 });
 
-app.get('/api/dispatches/:id', (req: Request, res: Response) => {
+app.get('/api/dispatches/:id', requireAuth, (req: Request, res: Response) => {
   const id = String(req.params.id ?? '').trim();
   if (!ID_PATTERN.test(id)) {
     res.status(400).json({ error: 'شناسه رسید نامعتبر است.' });
@@ -514,7 +875,7 @@ app.get('/api/dispatches/:id', (req: Request, res: Response) => {
   res.json({ dispatch: record });
 });
 
-app.get('/api/dispatches/:id/csv', (req: Request, res: Response) => {
+app.get('/api/dispatches/:id/csv', requireAdmin, (req: Request, res: Response) => {
   const id = String(req.params.id ?? '').trim();
   if (!ID_PATTERN.test(id)) {
     res.status(400).json({ error: 'شناسه رسید نامعتبر است.' });
@@ -558,11 +919,11 @@ app.get('/api/dispatches/:id/csv', (req: Request, res: Response) => {
   res.send(csv);
 });
 
-app.get('/api/settings', (_req: Request, res: Response) => {
+app.get('/api/settings', requireAdmin, (_req: Request, res: Response) => {
   res.json({ settings });
 });
 
-app.post('/api/settings', (req: Request, res: Response) => {
+app.post('/api/settings', requireAdmin, (req: Request, res: Response) => {
   if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
     res.status(400).json({ error: 'ساختار تنظیمات ارسالی نامعتبر است.' });
     return;
@@ -605,7 +966,7 @@ app.post('/api/settings', (req: Request, res: Response) => {
   res.json({ settings });
 });
 
-app.post('/api/catalog/reset', (_req: Request, res: Response) => {
+app.post('/api/catalog/reset', requireAdmin, (_req: Request, res: Response) => {
   catalog = buildInitialCatalog();
   res.json({
     ok: true,

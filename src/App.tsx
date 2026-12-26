@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ClipboardList,
   History,
+  LogOut,
   ScanSearch,
   Send,
-  Settings,
+  Users,
   WifiOff,
 } from 'lucide-react';
+import { AuthScreen } from './components/AuthScreen.tsx';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { ItemEntrySheet } from './components/ItemEntrySheet.tsx';
@@ -14,15 +16,18 @@ import { KardexListView } from './components/KardexListView.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { QuickEntryView } from './components/QuickEntryView.tsx';
 import { ReviewSubmitModal } from './components/ReviewSubmitModal.tsx';
-import { SettingsView } from './components/SettingsView.tsx';
+import { UsersView } from './components/UsersView.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import type {
   ActiveTab,
-  ApiSettings,
+  AuthStatusResponse,
+  AuthUser,
   DispatchRecord,
   DraftMap,
   ListFilter,
   ListSort,
+  ManagedUser,
+  UserRole,
   Vendor,
   WasteBasketResponse,
   WasteItem,
@@ -125,17 +130,17 @@ export default function App() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<DispatchRecord | null>(null);
 
-  // History & Settings
+  // Auth state (Bearer token kept strictly in memory, never in localStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(false);
+
+  // History & Admin users
   const [dispatches, setDispatches] = useState<DispatchRecord[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [settings, setSettings] = useState<ApiSettings>({
-    mode: 'internal',
-    baseUrl: 'https://kardex-api.solico.example/v1',
-    basketEndpoint: '/waste-basket/{vendorId}',
-    submitEndpoint: '/waste-basket/{vendorId}/submit',
-    timeoutMs: 12000,
-    defaultOperator: 'اپراتور انبار ضایعات',
-  });
+  const [managedUsers, setManagedUsers] = useState<ManagedUser[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
 
   // Toast
   const [toast, setToast] = useState<string | null>(null);
@@ -173,9 +178,58 @@ export default function App() {
     return { filledCount, errorCount };
   }, [items, currentDrafts]);
 
-  const fetchVendors = useCallback(async () => {
+  const clearSessionState = useCallback(() => {
+    setAuthToken(null);
+    setCurrentUser(null);
+    setDispatches([]);
+    setManagedUsers([]);
+    setItems([]);
+    setVendors([]);
+    setReviewOpen(false);
+    setActiveItem(null);
+    setScannerOpen(false);
+    setActiveTab('quick');
+  }, []);
+
+  const authFetch = useCallback(
+    async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+      const headers = new Headers(init.headers);
+      if (authToken) {
+        headers.set('Authorization', `Bearer ${authToken}`);
+      }
+      const res = await fetchWithTimeout(input, { ...init, headers });
+      if (res.status === 401 && authToken) {
+        clearSessionState();
+        showToast('نشست کاربری پایان یافته است. لطفاً دوباره وارد شوید.');
+      }
+      return res;
+    },
+    [authToken, clearSessionState, showToast],
+  );
+
+  const checkAuthStatus = useCallback(async () => {
+    setAuthChecking(true);
     try {
-      const res = await fetchWithTimeout('/api/vendors');
+      const res = await fetchWithTimeout('/api/auth/status');
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatusResponse;
+        setNeedsBootstrap(data.needsBootstrap);
+      }
+    } catch {
+      // Fall back to login form
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  const fetchVendors = useCallback(async () => {
+    if (!authToken) return;
+    try {
+      const res = await authFetch('/api/vendors');
       if (!res.ok) throw new Error('دریافت لیست کارخانه‌ها ناموفق بود.');
       const data = (await res.json()) as { vendors: Vendor[]; date: string };
       setVendors(data.vendors);
@@ -185,10 +239,11 @@ export default function App() {
       const cached = loadJsonStorage<Vendor[]>('solico_vendors_cache_v1', [], isValidVendorArray);
       if (cached.length > 0) setVendors(cached);
     }
-  }, []);
+  }, [authToken, authFetch]);
 
   const fetchBasket = useCallback(
     async (vendorId: string, notify = false) => {
+      if (!authToken) return;
       basketAbortRef.current?.abort();
       const controller = new AbortController();
       basketAbortRef.current = controller;
@@ -197,7 +252,7 @@ export default function App() {
       setLoadingBasket(true);
       setBasketError(null);
       try {
-        const res = await fetchWithTimeout(`/api/waste-basket/${encodeURIComponent(vendorId)}`, {
+        const res = await authFetch(`/api/waste-basket/${encodeURIComponent(vendorId)}`, {
           signal: controller.signal,
         });
         if (!res.ok) throw new Error('خطا در دریافت لیست ضایعات از API کاردکس.');
@@ -224,13 +279,14 @@ export default function App() {
         if (reqSeq === basketSeqRef.current) setLoadingBasket(false);
       }
     },
-    [showToast],
+    [authToken, authFetch, showToast],
   );
 
   const fetchHistory = useCallback(async () => {
+    if (!authToken) return;
     setLoadingHistory(true);
     try {
-      const res = await fetchWithTimeout('/api/dispatches');
+      const res = await authFetch('/api/dispatches');
       if (!res.ok) return;
       const data = (await res.json()) as { dispatches: DispatchRecord[] };
       setDispatches(data.dispatches);
@@ -239,31 +295,39 @@ export default function App() {
     } finally {
       setLoadingHistory(false);
     }
-  }, []);
+  }, [authToken, authFetch]);
 
-  const fetchSettings = useCallback(async () => {
+  const fetchUsers = useCallback(async () => {
+    if (!authToken || currentUser?.role !== 'admin') return;
+    setLoadingUsers(true);
     try {
-      const res = await fetchWithTimeout('/api/settings');
+      const res = await authFetch('/api/users');
       if (!res.ok) return;
-      const data = (await res.json()) as { settings: ApiSettings };
-      setSettings(data.settings);
+      const data = (await res.json()) as { users: ManagedUser[] };
+      setManagedUsers(data.users);
     } catch {
-      // Keep default settings
+      // Ignore transient errors
+    } finally {
+      setLoadingUsers(false);
     }
-  }, []);
+  }, [authToken, currentUser?.role, authFetch]);
 
-  // Load initial data
+  // Load operational data after login
   useEffect(() => {
+    if (!authToken) return;
     void fetchVendors();
     void fetchHistory();
-    void fetchSettings();
+    if (currentUser?.role === 'admin') {
+      void fetchUsers();
+    }
     return () => {
       basketAbortRef.current?.abort();
     };
-  }, [fetchVendors, fetchHistory, fetchSettings]);
+  }, [authToken, currentUser?.role, fetchVendors, fetchHistory, fetchUsers]);
 
-  // Load vendor basket and persisted local draft when vendor changes
+  // Load vendor basket and persisted local draft when vendor changes (only when authenticated)
   useEffect(() => {
+    if (!authToken) return;
     const savedDraft = loadJsonStorage<DraftMap>(`${DRAFT_KEY_PREFIX}${selectedVendorId}`, {}, isValidDraftMap);
     setDraftsByVendor((prev) => ({
       ...prev,
@@ -273,7 +337,7 @@ export default function App() {
     setSearchQuery('');
     setListFilter('all');
     void fetchBasket(selectedVendorId);
-  }, [selectedVendorId, fetchBasket]);
+  }, [authToken, selectedVendorId, fetchBasket]);
 
   const updateDraft = useCallback(
     (productCode: string, damaged: string, undamaged: string) => {
@@ -364,12 +428,7 @@ export default function App() {
   }, []);
 
   const handleSubmitDispatch = useCallback(
-    async (meta: {
-      driverName: string;
-      vehiclePlate: string;
-      operatorName: string;
-      note: string;
-    }) => {
+    async (meta: { note: string }) => {
       setSubmitting(true);
       setSubmitError(null);
 
@@ -386,12 +445,12 @@ export default function App() {
         .filter((x): x is { productCode: string; damaged: number; undamaged: number } => Boolean(x));
 
       try {
-        const res = await fetchWithTimeout(`/api/waste-basket/${encodeURIComponent(selectedVendorId)}/submit`, {
+        const res = await authFetch(`/api/waste-basket/${encodeURIComponent(selectedVendorId)}/submit`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             items: payloadItems,
-            ...meta,
+            note: meta.note,
           }),
         });
         const data = (await res.json()) as {
@@ -421,38 +480,115 @@ export default function App() {
         setSubmitting(false);
       }
     },
-    [items, currentDrafts, selectedVendorId, fetchBasket, showToast],
+    [items, currentDrafts, selectedVendorId, authFetch, fetchBasket, showToast],
   );
 
-  const handleSaveSettings = useCallback(async (next: ApiSettings) => {
-    const res = await fetchWithTimeout('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
-    const data = (await res.json()) as { settings?: ApiSettings; error?: string };
-    if (!res.ok || !data.settings) {
-      throw new Error(data.error ?? 'خطا در ذخیره تنظیمات');
-    }
-    setSettings(data.settings);
-  }, []);
+  const handleDownloadCsv = useCallback(
+    async (record: DispatchRecord) => {
+      try {
+        const res = await authFetch(`/api/dispatches/${encodeURIComponent(record.id)}/csv`);
+        if (!res.ok) {
+          showToast('دانلود فایل اکسل ناموفق بود.');
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `solico-dispatch-${record.trackingCode.replace(/[^a-zA-Z0-9_-]/g, '')}.csv`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch {
+        showToast('خطا در دانلود فایل اکسل.');
+      }
+    },
+    [authFetch, showToast],
+  );
 
-  const handleResetCatalogStock = useCallback(async () => {
-    const res = await fetchWithTimeout('/api/catalog/reset', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as { vendors: Vendor[] };
-      setVendors(data.vendors);
-      await fetchBasket(selectedVendorId, false);
-      showToast('موجودی انبار به حالت اولیه بازگشت.');
+  const handleLogout = useCallback(async () => {
+    try {
+      await authFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session regardless
     }
-  }, [selectedVendorId, fetchBasket, showToast]);
+    clearSessionState();
+    void checkAuthStatus();
+  }, [authFetch, clearSessionState, checkAuthStatus]);
+
+  const handleCreateUser = useCallback(
+    async (payload: { displayName: string; username: string; password: string; role: UserRole }) => {
+      const res = await authFetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { user?: ManagedUser; error?: string };
+      if (!res.ok || !data.user) throw new Error(data.error ?? 'خطا در ایجاد کاربر');
+      setManagedUsers((prev) => [data.user!, ...prev]);
+    },
+    [authFetch],
+  );
+
+  const handleUpdateUser = useCallback(
+    async (id: string, patch: { active?: boolean; role?: UserRole; password?: string }) => {
+      const res = await authFetch(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as { user?: ManagedUser; error?: string };
+      if (!res.ok || !data.user) throw new Error(data.error ?? 'خطا در بروزرسانی کاربر');
+      setManagedUsers((prev) => prev.map((u) => (u.id === id ? data.user! : u)));
+      showToast('تغییرات کاربر ذخیره شد.');
+    },
+    [authFetch, showToast],
+  );
+
+  const handleDeleteUser = useCallback(
+    async (id: string) => {
+      const res = await authFetch(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) throw new Error(data.error ?? 'خطا در حذف کاربر');
+      setManagedUsers((prev) => prev.filter((u) => u.id !== id));
+      showToast('حساب کاربری حذف شد.');
+    },
+    [authFetch, showToast],
+  );
+
+  const isAdmin = currentUser?.role === 'admin';
 
   const navItems: { id: ActiveTab; label: string; icon: typeof ScanSearch }[] = [
     { id: 'quick', label: 'ثبت سریع', icon: ScanSearch },
     { id: 'list', label: 'لیست کامل', icon: ClipboardList },
     { id: 'history', label: 'تاریخچه', icon: History },
-    { id: 'settings', label: 'تنظیمات', icon: Settings },
+    ...(isAdmin ? [{ id: 'users' as const, label: 'کاربران', icon: Users }] : []),
   ];
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-[#F4F6F8] flex items-center justify-center p-4 text-sm text-slate-600">
+        در حال بررسی وضعیت سامانه...
+      </div>
+    );
+  }
+
+  if (!authToken || !currentUser) {
+    return (
+      <AuthScreen
+        needsBootstrap={needsBootstrap}
+        onAuthenticated={(token, user) => {
+          setAuthToken(token);
+          setCurrentUser(user);
+          setNeedsBootstrap(false);
+          setActiveTab('quick');
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F4F6F8] text-slate-900 flex flex-col">
@@ -483,10 +619,7 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="hidden lg:block">
-            <PWAInstallButton />
-          </div>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleOpenReview}
@@ -513,9 +646,19 @@ export default function App() {
                 <span className="text-slate-700 font-medium">{selectedVendor.shortName}</span>
               </>
             )}
+            <span className="mx-1.5" aria-hidden="true">·</span>
+            <span className="text-slate-700">{currentUser.displayName}</span>
           </div>
-          <div className="lg:hidden">
+          <div className="flex items-center gap-2">
             <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="min-h-[38px] px-3 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>خروج</span>
+            </button>
           </div>
         </div>
 
@@ -571,16 +714,22 @@ export default function App() {
         )}
 
         {activeTab === 'history' && (
-          <HistoryView dispatches={dispatches} loading={loadingHistory} />
+          <HistoryView
+            dispatches={dispatches}
+            loading={loadingHistory}
+            isAdmin={isAdmin}
+            onDownloadCsv={(record) => void handleDownloadCsv(record)}
+          />
         )}
 
-        {activeTab === 'settings' && (
-          <SettingsView
-            settings={settings}
-            onSaveSettings={handleSaveSettings}
-            onClearCurrentDraft={handleClearCurrentDraft}
-            onResetCatalogStock={handleResetCatalogStock}
-            draftFilledCount={draftStats.filledCount}
+        {activeTab === 'users' && isAdmin && (
+          <UsersView
+            currentUser={currentUser}
+            users={managedUsers}
+            loading={loadingUsers}
+            onCreateUser={handleCreateUser}
+            onUpdateUser={handleUpdateUser}
+            onDeleteUser={handleDeleteUser}
           />
         )}
       </main>
@@ -590,7 +739,7 @@ export default function App() {
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
         aria-label="منوی پایین"
       >
-        <div className="grid grid-cols-4 h-16 items-center">
+        <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} h-16 items-center`}>
           {navItems.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
@@ -649,8 +798,9 @@ export default function App() {
         vendor={selectedVendor}
         items={items}
         drafts={currentDrafts}
-        defaultOperator={settings.defaultOperator}
+        defaultOperator={currentUser.displayName}
         isOnline={isOnline}
+        isAdmin={isAdmin}
         submitting={submitting}
         submitError={submitError}
         receipt={receipt}
@@ -658,6 +808,8 @@ export default function App() {
         onSubmit={(meta) => void handleSubmitDispatch(meta)}
         onJumpToErrors={handleJumpToErrors}
         onEditItem={(item) => setActiveItem(item)}
+        onClearDraft={handleClearCurrentDraft}
+        onDownloadCsv={(record) => void handleDownloadCsv(record)}
       />
     </div>
   );

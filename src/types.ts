@@ -77,7 +77,31 @@ export interface ApiSettings {
   defaultOperator: string;
 }
 
-export type ActiveTab = 'quick' | 'list' | 'history' | 'settings';
+export type UserRole = 'admin' | 'operator';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  isEnvAdmin?: boolean;
+}
+
+export interface ManagedUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  needsBootstrap: boolean;
+  envAdminConfigured: boolean;
+}
+
+export type ActiveTab = 'quick' | 'list' | 'history' | 'users';
 
 export type ListFilter = 'all' | 'filled' | 'empty' | 'error';
 

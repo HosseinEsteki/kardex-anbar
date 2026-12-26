@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   Send,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { DispatchRecord, DraftMap, Vendor, WasteItem } from '../types.ts';
@@ -16,18 +17,16 @@ interface ReviewSubmitModalProps {
   drafts: DraftMap;
   defaultOperator: string;
   isOnline: boolean;
+  isAdmin: boolean;
   submitting: boolean;
   submitError: string | null;
   receipt: DispatchRecord | null;
   onClose: () => void;
-  onSubmit: (meta: {
-    driverName: string;
-    vehiclePlate: string;
-    operatorName: string;
-    note: string;
-  }) => void;
+  onSubmit: (meta: { note: string }) => void;
   onJumpToErrors: () => void;
   onEditItem: (item: WasteItem) => void;
+  onClearDraft: () => void;
+  onDownloadCsv: (record: DispatchRecord) => void;
 }
 
 export function ReviewSubmitModal({
@@ -37,6 +36,7 @@ export function ReviewSubmitModal({
   drafts,
   defaultOperator,
   isOnline,
+  isAdmin,
   submitting,
   submitError,
   receipt,
@@ -44,15 +44,11 @@ export function ReviewSubmitModal({
   onSubmit,
   onJumpToErrors,
   onEditItem,
+  onClearDraft,
+  onDownloadCsv,
 }: ReviewSubmitModalProps) {
-  const [driverName, setDriverName] = useState('');
-  const [vehiclePlate, setVehiclePlate] = useState('');
-  const [operatorName, setOperatorName] = useState(defaultOperator);
   const [note, setNote] = useState('');
-
-  useEffect(() => {
-    setOperatorName(defaultOperator);
-  }, [defaultOperator]);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const summary = useMemo(() => {
     const filled: { item: WasteItem; damaged: number; undamaged: number; total: number }[] = [];
@@ -105,7 +101,11 @@ export function ReviewSubmitModal({
               {receipt ? 'رسید تایید و ارسال به کاردکس' : 'بررسی و تایید نهایی سبد ارسال'}
             </h2>
             {vendor && !receipt && (
-              <p className="text-xs text-slate-500 mt-0.5">{vendor.name}</p>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {vendor.name}
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span>ثبت‌کننده: {defaultOperator}</span>
+              </p>
             )}
           </div>
           <button
@@ -146,15 +146,16 @@ export function ReviewSubmitModal({
             </div>
 
             <div className="flex flex-col sm:flex-row gap-2 pt-2">
-              <a
-                href={`/api/dispatches/${encodeURIComponent(receipt.id)}/csv`}
-                download
-                rel="noopener noreferrer"
-                className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center justify-center gap-2"
-              >
-                <Download className="w-4 h-4" />
-                <span>دانلود فایل اکسل (CSV)</span>
-              </a>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => onDownloadCsv(receipt)}
+                  className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>دانلود فایل اکسل (CSV)</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}
@@ -232,52 +233,6 @@ export function ReviewSubmitModal({
                 </div>
               )}
 
-              {/* Dispatch metadata inputs */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label htmlFor="meta-operator" className="block text-xs font-medium text-slate-600 mb-1">
-                    نام انباردار / ثبت‌کننده
-                  </label>
-                  <input
-                    id="meta-operator"
-                    type="text"
-                    maxLength={80}
-                    value={operatorName}
-                    onChange={(e) => setOperatorName(e.target.value)}
-                    placeholder="نام و نام خانوادگی"
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#0F2942]"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="meta-driver" className="block text-xs font-medium text-slate-600 mb-1">
-                    نام راننده (اختیاری)
-                  </label>
-                  <input
-                    id="meta-driver"
-                    type="text"
-                    maxLength={80}
-                    value={driverName}
-                    onChange={(e) => setDriverName(e.target.value)}
-                    placeholder="مثلاً محمد رضایی"
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#0F2942]"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="meta-plate" className="block text-xs font-medium text-slate-600 mb-1">
-                    شماره پلاک خودرو (اختیاری)
-                  </label>
-                  <input
-                    id="meta-plate"
-                    type="text"
-                    maxLength={40}
-                    value={vehiclePlate}
-                    onChange={(e) => setVehiclePlate(e.target.value)}
-                    placeholder="مثلاً ۶۲ ع ۴۸۵ ایران ۶۱"
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#0F2942]"
-                  />
-                </div>
-              </div>
-
               <div>
                 <label htmlFor="meta-note" className="block text-xs font-medium text-slate-600 mb-1">
                   توضیحات ارسال (اختیاری)
@@ -344,30 +299,66 @@ export function ReviewSubmitModal({
               </div>
             </div>
 
-            <div className="p-4 border-t border-slate-200 bg-white flex gap-2 pb-safe">
-              <button
-                type="button"
-                disabled={!canSubmit}
-                onClick={() =>
-                  onSubmit({
-                    driverName: driverName.trim(),
-                    vehiclePlate: vehiclePlate.trim(),
-                    operatorName: operatorName.trim() || defaultOperator,
-                    note: note.trim(),
-                  })
-                }
-                className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#0F2942] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 hover:bg-[#163B5E] disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.98] transition"
-              >
-                <Send className="w-4 h-4" />
-                <span>{submitting ? 'در حال ارسال به کاردکس...' : 'تایید نهایی و ارسال به API'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="min-h-[48px] px-4 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                بازگشت
-              </button>
+            <div className="p-4 border-t border-slate-200 bg-white space-y-2 pb-safe">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={!canSubmit}
+                  onClick={() => onSubmit({ note: note.trim() })}
+                  className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#0F2942] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 hover:bg-[#163B5E] disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.98] transition"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>{submitting ? 'در حال ارسال به کاردکس...' : 'تایید نهایی و ارسال به API'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmClear(false);
+                    onClose();
+                  }}
+                  className="min-h-[48px] px-4 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  بازگشت
+                </button>
+              </div>
+              {summary.filled.length > 0 && (
+                confirmClear ? (
+                  <div className="flex items-center justify-between gap-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2 text-xs">
+                    <span className="text-red-800 font-medium">
+                      مقادیر ثبت‌شده این کارخانه پاک شوند؟
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClearDraft();
+                          setConfirmClear(false);
+                          onClose();
+                        }}
+                        className="min-h-[34px] px-3 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700"
+                      >
+                        بله، پاک شود
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClear(false)}
+                        className="min-h-[34px] px-2.5 rounded-lg text-slate-700 hover:bg-white font-medium"
+                      >
+                        انصراف
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClear(true)}
+                    className="min-h-[38px] w-full rounded-xl text-xs font-medium text-red-700 hover:bg-red-50 inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>پاک کردن پیش‌نویس فعلی</span>
+                  </button>
+                )
+              )}
             </div>
           </>
         )}
