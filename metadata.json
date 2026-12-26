@@ -1,0 +1,6 @@
+{
+  "name": "کاردکس ضایعات سولیکو",
+  "description": "سامانه اندروید و تحت وب انبار و کاردکس شرکت سولیکو برای ثبت و ارسال روزانه سبد ضایعات به کارخانه‌های مقصد",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
