@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { AuthUser, ManagedUser, UserRole } from '../types.ts';
 import { formatFaDateTime, formatFaNumber } from '../utils/format.ts';
+import { USER_ROLE_OPTIONS, getRoleLabel } from '../utils/roles.ts';
 
 interface UsersViewProps {
   currentUser: AuthUser;
@@ -38,7 +39,7 @@ export function UsersView({
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [role, setRole] = useState<UserRole>('operator');
+  const [role, setRole] = useState<UserRole>('warehouse_keeper');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
@@ -63,7 +64,7 @@ export function UsersView({
       setDisplayName('');
       setUsername('');
       setPassword('');
-      setRole('operator');
+      setRole('warehouse_keeper');
       setFormSuccess('حساب کاربری جدید با موفقیت ایجاد شد.');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'خطا در ایجاد حساب کاربری');
@@ -148,7 +149,7 @@ export function UsersView({
           </div>
           <div>
             <label htmlFor="new-role" className="block text-xs font-medium text-slate-700 mb-1">
-              نقش کاربر
+              سطح دسترسی
             </label>
             <select
               id="new-role"
@@ -156,10 +157,22 @@ export function UsersView({
               onChange={(e) => setRole(e.target.value as UserRole)}
               className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:border-[#0F2942]"
             >
-              <option value="operator">انباردار (فقط ثبت و ارسال)</option>
-              <option value="admin">مدیر سیستم</option>
+              {USER_ROLE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.selectLabel}
+                </option>
+              ))}
             </select>
           </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-slate-100">
+          {USER_ROLE_OPTIONS.map((option) => (
+            <div key={option.value} className="space-y-1">
+              <div className="text-xs font-bold text-slate-900">{option.label}</div>
+              <p className="text-xs text-slate-500 leading-5">{option.summary}</p>
+            </div>
+          ))}
         </div>
 
         {formError && (
@@ -224,7 +237,7 @@ export function UsersView({
                       <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
                         <span className="font-mono text-slate-700">{u.username}</span>
                         <span className="mx-1.5" aria-hidden="true">·</span>
-                        <span>{u.role === 'admin' ? 'مدیر سیستم' : 'انباردار'}</span>
+                        <span className="text-slate-700 font-medium">{getRoleLabel(u.role)}</span>
                         <span className="mx-1.5" aria-hidden="true">·</span>
                         <span className={u.active ? 'text-[#0D7A5F] font-medium' : 'text-red-700 font-medium'}>
                           {u.active ? 'فعال' : 'غیرفعال'}
@@ -235,6 +248,27 @@ export function UsersView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {!isSelf && (
+                        <select
+                          aria-label={`سطح دسترسی ${u.displayName}`}
+                          value={u.role}
+                          onChange={(e) => {
+                            const nextRole = e.target.value as UserRole;
+                            setActionError(null);
+                            void onUpdateUser(u.id, { role: nextRole }).catch((err) =>
+                              setActionError(err instanceof Error ? err.message : 'خطا در تغییر سطح دسترسی'),
+                            );
+                          }}
+                          className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus:border-[#0F2942]"
+                        >
+                          {USER_ROLE_OPTIONS.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => {

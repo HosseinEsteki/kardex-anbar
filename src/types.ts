@@ -77,7 +77,7 @@ export interface ApiSettings {
   defaultOperator: string;
 }
 
-export type UserRole = 'admin' | 'operator';
+export type UserRole = 'warehouse_keeper' | 'kardex_officer' | 'super_admin';
 
 export interface AuthUser {
   id: string;
@@ -101,11 +101,57 @@ export interface AuthStatusResponse {
   envAdminConfigured: boolean;
 }
 
-export type ActiveTab = 'quick' | 'list' | 'history' | 'users';
+export type ActiveTab = 'quick' | 'list' | 'exchange' | 'history' | 'users';
 
 export type ListFilter = 'all' | 'filled' | 'empty' | 'error';
 
 export type ListSort = 'category' | 'code' | 'name' | 'stock_desc' | 'recent';
+
+export type BatchStatus = 'sent' | 'in_progress' | 'submitted' | 'reviewed' | 'revision_requested';
+
+export type ImportMode = 'replace' | 'merge';
+
+export interface OperatorSummary {
+  id: string;
+  username: string;
+  displayName: string;
+  active: boolean;
+}
+
+export interface DataBatch {
+  id: string;
+  batchCode: string;
+  title: string;
+  vendorId: string;
+  vendorName: string;
+  sourceFileName: string;
+  importMode: ImportMode;
+  createdAt: string;
+  createdByUserId: string;
+  createdByName: string;
+  assignedToUserId: string | null; // null = همه ثبت‌کنندگان انبار
+  assignedToName: string;
+  adminNote: string;
+  status: BatchStatus;
+  itemCount: number;
+  totalStockUnits: number;
+  items: WasteItem[];
+  acknowledgedAt: string | null;
+  acknowledgedByName: string | null;
+  submittedAt: string | null;
+  submittedByUserId: string | null;
+  submittedByName: string | null;
+  dispatchId: string | null;
+  dispatchTrackingCode: string | null;
+  resultItems: DispatchLineItem[];
+  resultNote: string;
+  totalDamaged: number;
+  totalUndamaged: number;
+  totalSent: number;
+  reviewedAt: string | null;
+  reviewedByName: string | null;
+  reviewNote: string;
+}
 
 export interface ParsedEntry {
   damaged: number;

@@ -6,11 +6,11 @@ import { formatFaDateTime, formatFaNumber } from '../utils/format.ts';
 interface HistoryViewProps {
   dispatches: DispatchRecord[];
   loading: boolean;
-  isAdmin: boolean;
+  canExport: boolean;
   onDownloadCsv: (record: DispatchRecord) => void;
 }
 
-export function HistoryView({ dispatches, loading, isAdmin, onDownloadCsv }: HistoryViewProps) {
+export function HistoryView({ dispatches, loading, canExport, onDownloadCsv }: HistoryViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(dispatches[0]?.id ?? null);
   const [payloadId, setPayloadId] = useState<string | null>(null);
 
@@ -107,7 +107,7 @@ export function HistoryView({ dispatches, loading, isAdmin, onDownloadCsv }: His
                     )}
                   </div>
 
-                  {isAdmin && (
+                  {canExport && (
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
@@ -128,7 +128,7 @@ export function HistoryView({ dispatches, loading, isAdmin, onDownloadCsv }: His
                     </div>
                   )}
 
-                  {isAdmin && showPayload && (
+                  {canExport && showPayload && (
                     <pre
                       dir="ltr"
                       className="rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono overflow-x-auto max-h-60 leading-5"

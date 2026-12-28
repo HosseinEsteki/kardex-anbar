@@ -17,7 +17,7 @@ interface ReviewSubmitModalProps {
   drafts: DraftMap;
   defaultOperator: string;
   isOnline: boolean;
-  isAdmin: boolean;
+  canExport: boolean;
   submitting: boolean;
   submitError: string | null;
   receipt: DispatchRecord | null;
@@ -36,7 +36,7 @@ export function ReviewSubmitModal({
   drafts,
   defaultOperator,
   isOnline,
-  isAdmin,
+  canExport,
   submitting,
   submitError,
   receipt,
@@ -146,7 +146,7 @@ export function ReviewSubmitModal({
             </div>
 
             <div className="flex flex-col sm:flex-row gap-2 pt-2">
-              {isAdmin && (
+              {canExport && (
                 <button
                   type="button"
                   onClick={() => onDownloadCsv(receipt)}

@@ -69,24 +69,43 @@ export function toManagedUser(record: StoredUserRecord): ManagedUser {
   };
 }
 
-export function sanitizeStoredUsers(raw: unknown): StoredUserRecord[] {
-  if (!Array.isArray(raw)) return [];
+export function parseStrictUserRole(raw: unknown): UserRole | null {
+  if (raw === 'warehouse_keeper' || raw === 'kardex_officer' || raw === 'super_admin') {
+    return raw;
+  }
+  return null;
+}
+
+export function normalizeStoredRole(raw: unknown): UserRole | null {
+  if (raw === 'super_admin' || raw === 'admin') return 'super_admin';
+  if (raw === 'kardex_officer') return 'kardex_officer';
+  if (raw === 'warehouse_keeper' || raw === 'operator') return 'warehouse_keeper';
+  return null;
+}
+
+export function sanitizeStoredUsers(raw: unknown): { users: StoredUserRecord[]; migrated: boolean } {
+  if (!Array.isArray(raw)) return { users: [], migrated: false };
   const out: StoredUserRecord[] = [];
   const seen = new Set<string>();
+  let migrated = false;
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as Partial<StoredUserRecord>;
+    const rec = item as Partial<StoredUserRecord> & { role?: unknown };
+    const normalizedRole = normalizeStoredRole(rec.role);
     if (
       typeof rec.id !== 'string' ||
       typeof rec.username !== 'string' ||
       typeof rec.displayName !== 'string' ||
-      (rec.role !== 'admin' && rec.role !== 'operator') ||
+      !normalizedRole ||
       typeof rec.active !== 'boolean' ||
       typeof rec.passwordSalt !== 'string' ||
       typeof rec.passwordHash !== 'string' ||
       typeof rec.createdAt !== 'string'
     ) {
       continue;
+    }
+    if (rec.role !== normalizedRole) {
+      migrated = true;
     }
     const uname = normalizeUsername(rec.username);
     if (!USERNAME_PATTERN.test(uname) || seen.has(uname)) continue;
@@ -95,14 +114,14 @@ export function sanitizeStoredUsers(raw: unknown): StoredUserRecord[] {
       id: rec.id,
       username: uname,
       displayName: rec.displayName.trim().slice(0, 80),
-      role: rec.role,
+      role: normalizedRole,
       active: rec.active,
       passwordSalt: rec.passwordSalt,
       passwordHash: rec.passwordHash,
       createdAt: rec.createdAt,
     });
   }
-  return out;
+  return { users: out, migrated };
 }
 
 export function getEnvAdminConfig(): { configured: boolean; username: string; passcode: string } {

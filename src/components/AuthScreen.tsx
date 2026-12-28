@@ -61,7 +61,7 @@ export function AuthScreen({ needsBootstrap, onAuthenticated }: AuthScreenProps)
           <h1 className="text-xl font-bold text-[#0F2942]">کاردکس ضایعات سولیکو</h1>
           <p className="text-xs sm:text-sm text-slate-500 leading-6">
             {needsBootstrap
-              ? 'راه‌اندازی اولیه: حساب مدیر سیستم را ایجاد کنید. پس از ثبت، این فرم برای همیشه قفل می‌شود.'
+              ? 'راه‌اندازی اولیه: حساب سوپر ادمین را ایجاد کنید. پس از ثبت، این فرم برای همیشه قفل می‌شود.'
               : 'برای ثبت و ارسال سبد روزانه ضایعات وارد حساب کاربری خود شوید.'}
           </p>
         </div>
@@ -70,7 +70,7 @@ export function AuthScreen({ needsBootstrap, onAuthenticated }: AuthScreenProps)
           {needsBootstrap && (
             <div>
               <label htmlFor="auth-displayname" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                نام و نام خانوادگی مدیر
+                نام و نام خانوادگی سوپر ادمین
               </label>
               <input
                 id="auth-displayname"
@@ -155,13 +155,13 @@ export function AuthScreen({ needsBootstrap, onAuthenticated }: AuthScreenProps)
             {submitting
               ? 'در حال بررسی...'
               : needsBootstrap
-                ? 'ثبت مدیر سیستم و ورود'
+                ? 'ثبت سوپر ادمین و ورود'
                 : 'ورود به سامانه'}
           </button>
 
           {!needsBootstrap && (
             <p className="text-center text-xs text-slate-500 pt-1">
-              ساخت حساب کاربری جدید فقط توسط مدیر سیستم انجام می‌شود.
+              ساخت حساب کاربری جدید فقط توسط سوپر ادمین انجام می‌شود.
             </p>
           )}
         </form>

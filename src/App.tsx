@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   ClipboardList,
   History,
   LogOut,
@@ -7,9 +8,11 @@ import {
   Send,
   Users,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal.tsx';
+import { DataExchangeView } from './components/DataExchangeView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { ItemEntrySheet } from './components/ItemEntrySheet.tsx';
 import { KardexListView } from './components/KardexListView.tsx';
@@ -22,17 +25,26 @@ import type {
   ActiveTab,
   AuthStatusResponse,
   AuthUser,
+  DataBatch,
   DispatchRecord,
   DraftMap,
+  ImportMode,
   ListFilter,
   ListSort,
   ManagedUser,
+  OperatorSummary,
   UserRole,
   Vendor,
   WasteBasketResponse,
   WasteItem,
 } from './types.ts';
+import type { RawImportItem } from './utils/excel.ts';
 import { formatFaDate, formatFaNumber, parseDraftEntry } from './utils/format.ts';
+import {
+  canManageKardex as hasKardexAccess,
+  canManageUsers as hasUserManagementAccess,
+  getRoleLabel,
+} from './utils/roles.ts';
 
 const DRAFT_KEY_PREFIX = 'solico_waste_draft_v1_';
 const CATALOG_CACHE_PREFIX = 'solico_waste_catalog_v1_';
@@ -136,11 +148,15 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(false);
 
-  // History & Admin users
+  // History, Batches & Admin users
   const [dispatches, setDispatches] = useState<DispatchRecord[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [managedUsers, setManagedUsers] = useState<ManagedUser[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [operators, setOperators] = useState<OperatorSummary[]>([]);
+  const [batches, setBatches] = useState<DataBatch[]>([]);
+  const [loadingBatches, setLoadingBatches] = useState(false);
+  const [activeBatch, setActiveBatch] = useState<DataBatch | null>(null);
 
   // Toast
   const [toast, setToast] = useState<string | null>(null);
@@ -154,11 +170,25 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const currentDrafts = draftsByVendor[selectedVendorId] ?? {};
+  const draftScopeKey = activeBatch ? `batch_${activeBatch.id}` : selectedVendorId;
+  const currentDrafts = draftsByVendor[draftScopeKey] ?? {};
 
   const selectedVendor = useMemo(
     () => vendors.find((v) => v.id === selectedVendorId),
     [vendors, selectedVendorId],
+  );
+
+  const pendingBatchesCount = useMemo(
+    () =>
+      batches.filter(
+        (b) => b.status === 'sent' || b.status === 'in_progress' || b.status === 'revision_requested',
+      ).length,
+    [batches],
+  );
+
+  const receivedBatchesCount = useMemo(
+    () => batches.filter((b) => b.status === 'submitted').length,
+    [batches],
   );
 
   const categories = useMemo(() => {
@@ -183,6 +213,9 @@ export default function App() {
     setCurrentUser(null);
     setDispatches([]);
     setManagedUsers([]);
+    setOperators([]);
+    setBatches([]);
+    setActiveBatch(null);
     setItems([]);
     setVendors([]);
     setReviewOpen(false);
@@ -298,7 +331,7 @@ export default function App() {
   }, [authToken, authFetch]);
 
   const fetchUsers = useCallback(async () => {
-    if (!authToken || currentUser?.role !== 'admin') return;
+    if (!authToken || !hasUserManagementAccess(currentUser?.role)) return;
     setLoadingUsers(true);
     try {
       const res = await authFetch('/api/users');
@@ -312,22 +345,65 @@ export default function App() {
     }
   }, [authToken, currentUser?.role, authFetch]);
 
+  const fetchOperators = useCallback(async () => {
+    if (!authToken || !hasKardexAccess(currentUser?.role)) return;
+    try {
+      const res = await authFetch('/api/operators');
+      if (!res.ok) return;
+      const data = (await res.json()) as { operators: OperatorSummary[] };
+      setOperators(data.operators);
+    } catch {
+      // Ignore transient errors
+    }
+  }, [authToken, currentUser?.role, authFetch]);
+
+  const fetchBatches = useCallback(async () => {
+    if (!authToken) return;
+    setLoadingBatches(true);
+    try {
+      const res = await authFetch('/api/batches');
+      if (!res.ok) return;
+      const data = (await res.json()) as { batches: DataBatch[] };
+      setBatches(data.batches);
+    } catch {
+      // Ignore transient errors
+    } finally {
+      setLoadingBatches(false);
+    }
+  }, [authToken, authFetch]);
+
   // Load operational data after login
   useEffect(() => {
     if (!authToken) return;
     void fetchVendors();
     void fetchHistory();
-    if (currentUser?.role === 'admin') {
+    void fetchBatches();
+    if (hasKardexAccess(currentUser?.role)) {
+      void fetchOperators();
+    }
+    if (hasUserManagementAccess(currentUser?.role)) {
       void fetchUsers();
     }
     return () => {
       basketAbortRef.current?.abort();
     };
-  }, [authToken, currentUser?.role, fetchVendors, fetchHistory, fetchUsers]);
+  }, [authToken, currentUser?.role, fetchVendors, fetchHistory, fetchBatches, fetchUsers, fetchOperators]);
 
-  // Load vendor basket and persisted local draft when vendor changes (only when authenticated)
+  // Load vendor basket and persisted local draft when vendor changes (only when authenticated and not overriding with an active batch)
   useEffect(() => {
     if (!authToken) return;
+    if (activeBatch && activeBatch.vendorId === selectedVendorId) {
+      const batchDraftKey = `batch_${activeBatch.id}`;
+      const savedDraft = loadJsonStorage<DraftMap>(`${DRAFT_KEY_PREFIX}${batchDraftKey}`, {}, isValidDraftMap);
+      setDraftsByVendor((prev) => ({
+        ...prev,
+        [batchDraftKey]: prev[batchDraftKey] ?? savedDraft,
+      }));
+      setItems(activeBatch.items);
+      setLoadingBasket(false);
+      setBasketError(null);
+      return;
+    }
     const savedDraft = loadJsonStorage<DraftMap>(`${DRAFT_KEY_PREFIX}${selectedVendorId}`, {}, isValidDraftMap);
     setDraftsByVendor((prev) => ({
       ...prev,
@@ -337,12 +413,12 @@ export default function App() {
     setSearchQuery('');
     setListFilter('all');
     void fetchBasket(selectedVendorId);
-  }, [authToken, selectedVendorId, fetchBasket]);
+  }, [authToken, selectedVendorId, activeBatch, fetchBasket]);
 
   const updateDraft = useCallback(
     (productCode: string, damaged: string, undamaged: string) => {
       setDraftsByVendor((prev) => {
-        const vendorDraft = { ...(prev[selectedVendorId] ?? {}) };
+        const vendorDraft = { ...(prev[draftScopeKey] ?? {}) };
         if (damaged === '' && undamaged === '') {
           delete vendorDraft[productCode];
         } else {
@@ -352,17 +428,17 @@ export default function App() {
             updatedAt: Date.now(),
           };
         }
-        saveJsonStorage(`${DRAFT_KEY_PREFIX}${selectedVendorId}`, vendorDraft);
-        return { ...prev, [selectedVendorId]: vendorDraft };
+        saveJsonStorage(`${DRAFT_KEY_PREFIX}${draftScopeKey}`, vendorDraft);
+        return { ...prev, [draftScopeKey]: vendorDraft };
       });
     },
-    [selectedVendorId],
+    [draftScopeKey],
   );
 
   const handleInlineChange = useCallback(
     (productCode: string, field: 'damaged' | 'undamaged', value: string) => {
       setDraftsByVendor((prev) => {
-        const vendorDraft = { ...(prev[selectedVendorId] ?? {}) };
+        const vendorDraft = { ...(prev[draftScopeKey] ?? {}) };
         const existing = vendorDraft[productCode] ?? { damaged: '', undamaged: '', updatedAt: 0 };
         const nextDamaged = field === 'damaged' ? value : existing.damaged;
         const nextUndamaged = field === 'undamaged' ? value : existing.undamaged;
@@ -376,11 +452,11 @@ export default function App() {
             updatedAt: Date.now(),
           };
         }
-        saveJsonStorage(`${DRAFT_KEY_PREFIX}${selectedVendorId}`, vendorDraft);
-        return { ...prev, [selectedVendorId]: vendorDraft };
+        saveJsonStorage(`${DRAFT_KEY_PREFIX}${draftScopeKey}`, vendorDraft);
+        return { ...prev, [draftScopeKey]: vendorDraft };
       });
     },
-    [selectedVendorId],
+    [draftScopeKey],
   );
 
   const handleSaveSheet = useCallback(
@@ -410,10 +486,10 @@ export default function App() {
   );
 
   const handleClearCurrentDraft = useCallback(() => {
-    setDraftsByVendor((prev) => ({ ...prev, [selectedVendorId]: {} }));
-    saveJsonStorage(`${DRAFT_KEY_PREFIX}${selectedVendorId}`, {});
-    showToast('پیش‌نویس کارخانه فعلی پاک شد.');
-  }, [selectedVendorId, showToast]);
+    setDraftsByVendor((prev) => ({ ...prev, [draftScopeKey]: {} }));
+    saveJsonStorage(`${DRAFT_KEY_PREFIX}${draftScopeKey}`, {});
+    showToast('پیش‌نویس فعلی پاک شد.');
+  }, [draftScopeKey, showToast]);
 
   const handleJumpToErrors = useCallback(() => {
     setActiveTab('list');
@@ -451,6 +527,7 @@ export default function App() {
           body: JSON.stringify({
             items: payloadItems,
             note: meta.note,
+            batchId: activeBatch?.id,
           }),
         });
         const data = (await res.json()) as {
@@ -458,6 +535,7 @@ export default function App() {
           validationErrors?: { productCode: string; name: string; reason: string }[];
           dispatch?: DispatchRecord;
           updatedVendor?: Vendor;
+          updatedBatch?: DataBatch | null;
         };
 
         if (!res.ok || !data.dispatch) {
@@ -468,19 +546,26 @@ export default function App() {
 
         setReceipt(data.dispatch);
         setDispatches((prev) => [data.dispatch!, ...prev]);
-        // Clear draft for this vendor now that batch is accepted
-        setDraftsByVendor((prev) => ({ ...prev, [selectedVendorId]: {} }));
-        saveJsonStorage(`${DRAFT_KEY_PREFIX}${selectedVendorId}`, {});
+        // Clear draft for the current scope now that batch is accepted
+        setDraftsByVendor((prev) => ({ ...prev, [draftScopeKey]: {} }));
+        saveJsonStorage(`${DRAFT_KEY_PREFIX}${draftScopeKey}`, {});
+
+        if (data.updatedBatch) {
+          setBatches((prev) => prev.map((b) => (b.id === data.updatedBatch!.id ? data.updatedBatch! : b)));
+          setActiveBatch(null);
+          showToast(`دیتای بسته ${data.updatedBatch.batchCode} برای مسئول کاردکس ارسال شد.`);
+        } else {
+          showToast(`حواله ${data.dispatch.trackingCode} با موفقیت ارسال شد.`);
+        }
         // Refresh Kardex stock from server
         await fetchBasket(selectedVendorId, false);
-        showToast(`حواله ${data.dispatch.trackingCode} با موفقیت ارسال شد.`);
       } catch {
         setSubmitError('ارتباط با سرور API برقرار نشد. پیش‌نویس شما همچنان محفوظ است.');
       } finally {
         setSubmitting(false);
       }
     },
-    [items, currentDrafts, selectedVendorId, authFetch, fetchBasket, showToast],
+    [items, currentDrafts, selectedVendorId, activeBatch, draftScopeKey, authFetch, fetchBasket, showToast],
   );
 
   const handleDownloadCsv = useCallback(
@@ -527,8 +612,9 @@ export default function App() {
       const data = (await res.json()) as { user?: ManagedUser; error?: string };
       if (!res.ok || !data.user) throw new Error(data.error ?? 'خطا در ایجاد کاربر');
       setManagedUsers((prev) => [data.user!, ...prev]);
+      void fetchOperators();
     },
-    [authFetch],
+    [authFetch, fetchOperators],
   );
 
   const handleUpdateUser = useCallback(
@@ -541,9 +627,10 @@ export default function App() {
       const data = (await res.json()) as { user?: ManagedUser; error?: string };
       if (!res.ok || !data.user) throw new Error(data.error ?? 'خطا در بروزرسانی کاربر');
       setManagedUsers((prev) => prev.map((u) => (u.id === id ? data.user! : u)));
+      void fetchOperators();
       showToast('تغییرات کاربر ذخیره شد.');
     },
-    [authFetch, showToast],
+    [authFetch, fetchOperators, showToast],
   );
 
   const handleDeleteUser = useCallback(
@@ -554,18 +641,164 @@ export default function App() {
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok) throw new Error(data.error ?? 'خطا در حذف کاربر');
       setManagedUsers((prev) => prev.filter((u) => u.id !== id));
+      void fetchOperators();
       showToast('حساب کاربری حذف شد.');
+    },
+    [authFetch, fetchOperators, showToast],
+  );
+
+  const handleImportCatalogOnly = useCallback(
+    async (payload: {
+      vendorId: string;
+      newVendorName?: string;
+      mode: ImportMode;
+      items: RawImportItem[];
+    }) => {
+      const res = await authFetch('/api/catalog/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        vendor?: Vendor;
+        vendors?: Vendor[];
+      };
+      if (!res.ok || !data.ok) throw new Error(data.error ?? 'خطا در مقداردهی کاردکس');
+      if (data.vendors) setVendors(data.vendors);
+      if (data.vendor) {
+        setSelectedVendorId(data.vendor.id);
+        await fetchBasket(data.vendor.id, false);
+      }
+      showToast('موجودی کاردکس از فایل اکسل مقداردهی شد.');
+    },
+    [authFetch, fetchBasket, showToast],
+  );
+
+  const handleCreateBatch = useCallback(
+    async (payload: {
+      title: string;
+      vendorId: string;
+      newVendorName?: string;
+      sourceFileName: string;
+      importMode: ImportMode;
+      assignedToUserId: string;
+      adminNote: string;
+      items?: RawImportItem[];
+      useCurrentCatalog: boolean;
+    }) => {
+      const res = await authFetch('/api/batches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        batch?: DataBatch;
+        vendors?: Vendor[];
+        error?: string;
+      };
+      if (!res.ok || !data.batch) throw new Error(data.error ?? 'خطا در ایجاد بسته داده');
+      setBatches((prev) => [data.batch!, ...prev]);
+      if (data.vendors) setVendors(data.vendors);
+      if (data.batch.vendorId === selectedVendorId) {
+        await fetchBasket(selectedVendorId, false);
+      }
+      showToast(`ضایعات ارسالی ${data.batch.batchCode} برای انباردار ارسال شد.`);
+    },
+    [authFetch, selectedVendorId, fetchBasket, showToast],
+  );
+
+  const handleOpenBatch = useCallback(
+    async (batch: DataBatch) => {
+      let currentBatch = batch;
+      try {
+        if (batch.status === 'sent' || batch.status === 'revision_requested') {
+          const res = await authFetch(`/api/batches/${encodeURIComponent(batch.id)}/acknowledge`, {
+            method: 'POST',
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { batch?: DataBatch };
+            if (data.batch) {
+              currentBatch = data.batch;
+              setBatches((prev) => prev.map((b) => (b.id === data.batch!.id ? data.batch! : b)));
+            }
+          }
+        }
+      } catch {
+        // Proceed locally if network hiccups
+      }
+
+      const key = `batch_${currentBatch.id}`;
+      // Pre-fill previous submission counts when revising
+      if (currentBatch.resultItems.length > 0) {
+        const prefill: DraftMap = {};
+        for (const line of currentBatch.resultItems) {
+          prefill[line.productCode] = {
+            damaged: line.damaged > 0 ? String(line.damaged) : '',
+            undamaged: line.undamaged > 0 ? String(line.undamaged) : '',
+            updatedAt: Date.now(),
+          };
+        }
+        setDraftsByVendor((prev) => ({ ...prev, [key]: prev[key] ?? prefill }));
+      }
+
+      setActiveBatch(currentBatch);
+      setSelectedVendorId(currentBatch.vendorId);
+      setItems(currentBatch.items);
+      setSelectedCategory('all');
+      setSearchQuery('');
+      setListFilter('all');
+      setActiveTab('quick');
+      showToast(`بسته «${currentBatch.title}» باز شد.`);
     },
     [authFetch, showToast],
   );
 
-  const isAdmin = currentUser?.role === 'admin';
+  const handleReviewBatch = useCallback(
+    async (batchId: string, status: 'reviewed' | 'revision_requested', reviewNote: string) => {
+      const res = await authFetch(`/api/batches/${encodeURIComponent(batchId)}/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      const data = (await res.json()) as { batch?: DataBatch; error?: string };
+      if (!res.ok || !data.batch) {
+        showToast(data.error ?? 'خطا در ثبت بررسی');
+        return;
+      }
+      setBatches((prev) => prev.map((b) => (b.id === batchId ? data.batch! : b)));
+      showToast(status === 'reviewed' ? 'دیتای دریافتی تایید نهایی شد.' : 'بسته برای اصلاح به انباردار برگردانده شد.');
+    },
+    [authFetch, showToast],
+  );
+
+  const handleDeleteBatch = useCallback(
+    async (batchId: string) => {
+      const res = await authFetch(`/api/batches/${encodeURIComponent(batchId)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        showToast(data.error ?? 'خطا در حذف بسته داده');
+        return;
+      }
+      setBatches((prev) => prev.filter((b) => b.id !== batchId));
+      if (activeBatch?.id === batchId) setActiveBatch(null);
+      showToast('بسته داده حذف شد.');
+    },
+    [authFetch, activeBatch, showToast],
+  );
+
+  const canManageKardex = hasKardexAccess(currentUser?.role);
+  const canManageUsers = hasUserManagementAccess(currentUser?.role);
 
   const navItems: { id: ActiveTab; label: string; icon: typeof ScanSearch }[] = [
     { id: 'quick', label: 'ثبت سریع', icon: ScanSearch },
     { id: 'list', label: 'لیست کامل', icon: ClipboardList },
+    { id: 'exchange', label: canManageKardex ? 'تبادل داده' : 'بسته‌ها', icon: ArrowLeftRight },
     { id: 'history', label: 'تاریخچه', icon: History },
-    ...(isAdmin ? [{ id: 'users' as const, label: 'کاربران', icon: Users }] : []),
+    ...(canManageUsers ? [{ id: 'users' as const, label: 'کاربران', icon: Users }] : []),
   ];
 
   if (authChecking) {
@@ -648,6 +881,8 @@ export default function App() {
             )}
             <span className="mx-1.5" aria-hidden="true">·</span>
             <span className="text-slate-700">{currentUser.displayName}</span>
+            <span className="mx-1.5" aria-hidden="true">·</span>
+            <span className="text-slate-600">{getRoleLabel(currentUser.role)}</span>
           </div>
           <div className="flex items-center gap-2">
             <PWAInstallButton />
@@ -669,6 +904,62 @@ export default function App() {
           </div>
         )}
 
+        {activeBatch && (activeTab === 'quick' || activeTab === 'list') && (
+          <div className="rounded-xl bg-[#0F2942] text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-xs sm:text-sm font-bold">
+                بسته فعال: {activeBatch.title}
+                <span className="font-mono text-white/75 ms-2 text-xs">{activeBatch.batchCode}</span>
+              </div>
+              <div className="text-xs text-white/80">
+                ارسال از: {activeBatch.createdByName}
+                {activeBatch.adminNote ? ` · ${activeBatch.adminNote}` : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveBatch(null);
+                showToast('از حالت بسته خارج شدید.');
+              }}
+              className="min-h-[36px] px-3 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>خروج از بسته</span>
+            </button>
+          </div>
+        )}
+
+        {!canManageKardex && !activeBatch && pendingBatchesCount > 0 && activeTab === 'quick' && (
+          <div className="rounded-xl bg-[#F4FAF8] border border-[#0D7A5F]/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs sm:text-sm text-[#0D7A5F] font-medium tabular-nums">
+              شما {formatFaNumber(pendingBatchesCount)} بسته داده جدید یا در حال ثبت از طرف مسئول کاردکس دارید.
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('exchange')}
+              className="min-h-[36px] px-3.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold hover:bg-[#0B664F] whitespace-nowrap shrink-0"
+            >
+              مشاهده بسته‌ها
+            </button>
+          </div>
+        )}
+
+        {canManageKardex && !activeBatch && receivedBatchesCount > 0 && activeTab === 'quick' && (
+          <div className="rounded-xl bg-[#F4FAF8] border border-[#0D7A5F]/25 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs sm:text-sm text-[#0D7A5F] font-medium tabular-nums">
+              {formatFaNumber(receivedBatchesCount)} بسته ضایعات توسط انباردار ثبت و ارسال شده و آماده خروجی اکسل است.
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('exchange')}
+              className="min-h-[36px] px-3.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold hover:bg-[#0B664F] whitespace-nowrap shrink-0"
+            >
+              مشاهده و خروجی اکسل
+            </button>
+          </div>
+        )}
+
         {basketError && (
           <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs sm:text-sm text-amber-900">
             {basketError}
@@ -679,7 +970,12 @@ export default function App() {
           <QuickEntryView
             vendors={vendors}
             selectedVendorId={selectedVendorId}
-            onSelectVendor={setSelectedVendorId}
+            onSelectVendor={(vendorId) => {
+              if (activeBatch && activeBatch.vendorId !== vendorId) {
+                setActiveBatch(null);
+              }
+              setSelectedVendorId(vendorId);
+            }}
             items={items}
             drafts={currentDrafts}
             categories={categories}
@@ -713,16 +1009,35 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'exchange' && (
+          <DataExchangeView
+            canManageKardex={canManageKardex}
+            vendors={vendors}
+            selectedVendorId={selectedVendorId}
+            currentVendorItems={items}
+            operators={operators}
+            batches={batches}
+            loadingBatches={loadingBatches}
+            activeBatchId={activeBatch?.id ?? null}
+            onRefreshBatches={() => void fetchBatches()}
+            onImportCatalogOnly={handleImportCatalogOnly}
+            onCreateBatch={handleCreateBatch}
+            onOpenBatch={handleOpenBatch}
+            onReviewBatch={handleReviewBatch}
+            onDeleteBatch={handleDeleteBatch}
+          />
+        )}
+
         {activeTab === 'history' && (
           <HistoryView
             dispatches={dispatches}
             loading={loadingHistory}
-            isAdmin={isAdmin}
+            canExport={canManageKardex}
             onDownloadCsv={(record) => void handleDownloadCsv(record)}
           />
         )}
 
-        {activeTab === 'users' && isAdmin && (
+        {activeTab === 'users' && canManageUsers && (
           <UsersView
             currentUser={currentUser}
             users={managedUsers}
@@ -739,7 +1054,7 @@ export default function App() {
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
         aria-label="منوی پایین"
       >
-        <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} h-16 items-center`}>
+        <div className={`grid ${canManageUsers ? 'grid-cols-5' : 'grid-cols-4'} h-16 items-center`}>
           {navItems.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
@@ -800,7 +1115,7 @@ export default function App() {
         drafts={currentDrafts}
         defaultOperator={currentUser.displayName}
         isOnline={isOnline}
-        isAdmin={isAdmin}
+        canExport={canManageKardex}
         submitting={submitting}
         submitError={submitError}
         receipt={receipt}
